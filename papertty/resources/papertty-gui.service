@@ -1,0 +1,65 @@
+[Unit]
+Description=PaperTTY GUI (Xorg+i3+rofi) -> e-ink (Radxa Zero)
+After=multi-user.target systemd-user-sessions.service
+Wants=systemd-udev-settle.service
+After=systemd-udev-settle.service
+Conflicts=getty@tty1.service
+Conflicts=epd-mirror.service
+StartLimitIntervalSec=30
+StartLimitBurst=3
+
+# If this fails, fall back to the known-good TTY mirroring service.
+OnFailure=epd-mirror.service
+OnFailureJobMode=replace
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/home/radxa/e-Paper/PaperTTY
+
+# Useful defaults; override with a systemd drop-in if needed.
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/home/radxa/e-Paper/PaperTTY
+Environment=EPD_BLIND_BUSY=1
+Environment=PAPERTTY_DRIVER=EPD4in2_V2_Radxa
+Environment=PAPERTTY_INVERT=0
+Environment=PAPERTTY_SLEEP=0.1
+Environment=PAPERTTY_FULLEVERY=50
+Environment=X_FB_W=400
+Environment=X_FB_H=300
+
+# Preflight checks with explicit error messages.
+ExecStartPre=/bin/sh -c 'set -eu; for c in openvt xinit x11vnc xrandr python3 xterm i3 rofi; do command -v "$c" >/dev/null 2>&1 || { echo "[papertty-gui][ERROR] missing command: $c"; exit 1; }; done'
+ExecStartPre=/bin/sh -c 'set -eu; test -e /dev/spidev1.0 || { echo "[papertty-gui][ERROR] missing /dev/spidev1.0 (SPI not enabled?)"; ls -l /dev/spidev* 2>/dev/null || true; exit 1; }'
+ExecStartPre=/bin/sh -c 'set -eu; test -e /dev/dri/card0 || { echo "[papertty-gui][ERROR] missing /dev/dri/card0 (DRM not available?)"; ls -l /dev/dri 2>/dev/null || true; exit 1; }'
+# Input devices can appear slightly later at boot; wait briefly, then continue with a warning.
+ExecStartPre=/bin/sh -c 'set -eu; for _ in $(seq 1 50); do ls /dev/input/event* >/dev/null 2>&1 && exit 0; sleep 0.2; done; echo "[papertty-gui][WARN] no /dev/input/event* yet; continuing anyway"; ls -l /dev/input 2>/dev/null || true; exit 0'
+ExecStartPre=/bin/sh -c '/usr/bin/chvt 1 2>/dev/null || true'
+ExecStartPre=/bin/sh -c '/bin/systemctl stop getty@tty1.service 2>/dev/null || true'
+ExecStartPre=/bin/sh -c '/bin/systemctl stop epd-mirror.service 2>/dev/null || true'
+# Kill stale processes from previous attempts. Use bracket patterns so we don't match this ExecStartPre shell.
+ExecStartPre=/bin/sh -c 'set -eu; echo "[papertty-gui] cleaning up stale processes (if any)"; pkill -f "[e]pd_4in2_V2_test.py" 2>/dev/null || true; pkill -f "[p]ython3 -m papertty.papertty" 2>/dev/null || true; pkill -f "[x]11vnc" 2>/dev/null || true; pkill -f "[X]org :0" 2>/dev/null || true; pkill -f "[x]init /usr/local/bin/radxa-eink-xinit.sh" 2>/dev/null || true'
+
+# Run Xorg on VT1 so locally-connected keyboard/mouse work, then:
+# - set X root size to 400x300
+# - start i3
+# - mod+Enter opens xterm, mod+f opens rofi
+# - start x11vnc (localhost only)
+# - start PaperTTY in VNC mode (no VNC viewer required)
+# openvt defaults to forking; use --exec + --wait so systemd can track the long-running process.
+ExecStart=/usr/bin/openvt -f -s -c 1 -e -w -- /usr/bin/xinit /usr/local/bin/radxa-eink-xinit.sh -- /usr/lib/xorg/Xorg :0 vt1 -nolisten tcp -keeptty
+
+TimeoutStartSec=120
+KillMode=mixed
+
+StandardOutput=journal+console
+StandardError=journal+console
+SyslogIdentifier=papertty-gui
+
+# Restart a few times on boot races; after StartLimit, the unit will fail and OnFailure will start epd-mirror.service.
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

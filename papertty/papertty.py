@@ -19,6 +19,7 @@ import papertty.drivers.drivers_color as drivers_color
 import papertty.drivers.drivers_colordraw as drivers_colordraw
 import papertty.drivers.driver_it8951 as driver_it8951
 import papertty.drivers.drivers_4in2 as driver_4in2
+import papertty.drivers.driver_radxa_4in2_v2 as driver_radxa_4in2_v2
 
 # for ioctl
 import fcntl
@@ -42,7 +43,6 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 # for tidy driver list
 from collections import OrderedDict
 # for VNC
-from vncdotool import api
 # for reading stdin data for use with Pillow
 from io import BytesIO
 
@@ -226,9 +226,18 @@ class PaperTTY:
 
     def recalculate_font(self, font):
         """Load the PIL or TrueType font"""
+        def _text_size(text):
+            if hasattr(font, "getbbox"):
+                left, top, right, bottom = font.getbbox(text)
+                return right - left, bottom - top
+            if hasattr(font, "getsize"):
+                return font.getsize(text)
+            mask = font.getmask(text)
+            return mask.size
+
         # get physical dimensions of font. Take the average width of
         # 1000 M's because oblique fonts a complicated.
-        self.font_width = font.getsize('M' * 1000)[0] // 1000
+        self.font_width = max(1, _text_size('M' * 1000)[0] // 1000)
         if 'getmetrics' in dir(font):
             metrics_ascent, metrics_descent = font.getmetrics()
             self.spacing = int(self.spacing) if self.spacing != 'auto' else (metrics_descent - 2)
@@ -242,7 +251,7 @@ class PaperTTY:
             self.spacing = int(self.spacing) if self.spacing != 'auto' else 0
             # pil fonts don't seem to have metrics, but all
             # characters seem to have the same height
-            self.font_height = font.getsize('a')[1] + self.spacing
+            self.font_height = _text_size('a')[1] + self.spacing
 
     def init_display(self):
         """Initialize the display - call the driver's init method"""
@@ -287,7 +296,7 @@ class PaperTTY:
         draw.rectangle([upper_left, lower_right], fill=self.white)
         return ImageChops.logical_xor(image, mask)
 
-    def showfb(self, fb_num, rotate=None, invert=False, sleep=1, full_interval=100):
+    def showfb(self, fb_num, rotate=None, invert=False, sleep=1, full_interval=100, crop=False, crop_x=0, crop_y=0):
         """Render the framebuffer - basically a copy-paste of showvnc at this point"""
         def _get_fb_info(fb_num):
             config_dir = "/sys/class/graphics/fb%d/" % fb_num
@@ -301,9 +310,25 @@ class PaperTTY:
 
         def _get_fb_img(fb_num):
             size, bpp = _get_fb_info(fb_num)
+            bytes_per_pixel = int(bpp / 8)
+            if bytes_per_pixel <= 0:
+                raise RuntimeError("Unsupported framebuffer bpp: {}".format(bpp))
+            expected_bytes = int(size[0] * size[1] * bytes_per_pixel)
             with open("/dev/fb%d" % fb_num, "rb") as f:
                 mode = "BGRX" if bpp == 32 else "BGR;16"
-                return Image.frombytes("RGB", size, f.read(), "raw", mode).convert("L")
+                raw = b""
+                while len(raw) < expected_bytes:
+                    chunk = f.read(expected_bytes - len(raw))
+                    if not chunk:
+                        break
+                    raw += chunk
+                if len(raw) != expected_bytes:
+                    raise RuntimeError(
+                        "Short read from /dev/fb{}: got {} bytes, expected {} ({}x{} @ {}bpp)".format(
+                            fb_num, len(raw), expected_bytes, size[0], size[1], bpp
+                        )
+                    )
+                return Image.frombytes("RGB", size, raw, "raw", mode).convert("L")
 
         previous_fb_img = None
         diff_bbox = None
@@ -317,9 +342,28 @@ class PaperTTY:
             # apply invert
             if invert:
                 new_fb_img = ImageOps.invert(new_fb_img)
-            # rescale image if needed
-            if new_fb_img.size != (self.driver.width, self.driver.height):
-                new_fb_img = new_fb_img.resize((self.driver.width, self.driver.height))
+            # crop (no scaling) or rescale image to fit display
+            target_size = (self.driver.width, self.driver.height)
+            if crop:
+                left = int(crop_x)
+                top = int(crop_y)
+                right = left + target_size[0]
+                bottom = top + target_size[1]
+                # pad with white if crop region is out of bounds
+                if left < 0 or top < 0 or right > new_fb_img.size[0] or bottom > new_fb_img.size[1]:
+                    background = Image.new(new_fb_img.mode, target_size, 255)
+                    src_left = max(0, left)
+                    src_top = max(0, top)
+                    src_right = min(new_fb_img.size[0], right)
+                    src_bottom = min(new_fb_img.size[1], bottom)
+                    if src_right > src_left and src_bottom > src_top:
+                        region = new_fb_img.crop((src_left, src_top, src_right, src_bottom))
+                        background.paste(region, (src_left - left, src_top - top))
+                    new_fb_img = background
+                else:
+                    new_fb_img = new_fb_img.crop((left, top, right, bottom))
+            elif new_fb_img.size != target_size:
+                new_fb_img = new_fb_img.resize(target_size)
             # if at least two frames have been processed, get a bounding box of their difference region
             if new_fb_img and previous_fb_img:
                 diff_bbox = self.band(self.img_diff(new_fb_img, previous_fb_img))
@@ -344,13 +388,22 @@ class PaperTTY:
                 if updates == 0:
                     updates = (updates + 1) % full_interval
                     print("initial ({}): {}".format(updates, new_fb_img.size))
+                    # Do a full refresh for the first frame (helps avoid ghosting / inverted-looking backgrounds)
+                    old_partial = self.partial
+                    self.partial = False
                     self.driver.draw(0, 0, new_fb_img)
+                    self.partial = old_partial
             previous_fb_img = new_fb_img.copy()
             time.sleep(float(sleep))
 
 
 
     def showvnc(self, host, display, password=None, rotate=None, invert=False, sleep=1, full_interval=100):
+        try:
+            from vncdotool import api  # type: ignore
+        except ModuleNotFoundError:
+            self.error("Missing optional dependency for VNC mode. Install vncdotool/twisted, or use fb/terminal/image/stdin modes.")
+
         with api.connect(':'.join([host, display]), password=password) as client:
             previous_vnc_image = None
             diff_bbox = None
@@ -395,7 +448,10 @@ class PaperTTY:
                     if updates == 0:
                         updates = (updates + 1) % full_interval
                         print("initial ({}): {}".format(updates, new_vnc_image.size))
+                        old_partial = self.partial
+                        self.partial = False
                         self.driver.draw(0, 0, new_vnc_image)
+                        self.partial = old_partial
                 previous_vnc_image = new_vnc_image.copy()
                 time.sleep(float(sleep))
 
@@ -1067,6 +1123,7 @@ def get_drivers():
     driverlist = [drivers_partial.EPD1in54, drivers_partial.EPD2in13,
                   drivers_partial.EPD2in13v2, drivers_partial.EPD2in9,
                   drivers_partial.EPD2in13d, driver_4in2.EPD4in2,
+                  driver_radxa_4in2_v2.EPD4in2_V2_Radxa,
 
                   drivers_full.EPD2in7, drivers_full.EPD3in7, drivers_full.EPD7in5,
                   drivers_color.EPD7in5b_V2, drivers_full.EPD7in5v2,
@@ -1197,8 +1254,7 @@ def stdin(settings, font, fontsize, width, portrait, nofold, spacing):
         if width:
             text = ptty.fold(text, width)
         else:
-            font_width = ptty.font.getsize('M')[0]
-            max_width = int((ptty.driver.width - 8) / font_width) if portrait else int(ptty.driver.height / font_width)
+            max_width = int((ptty.driver.width - 8) / ptty.font_width) if portrait else int(ptty.driver.height / ptty.font_width)
             text = ptty.fold(text, width=max_width)
     ptty.showtext(text, fill=ptty.driver.black, portrait=portrait)
 
@@ -1256,13 +1312,16 @@ def vnc(settings, host, display, password, rotate, invert, sleep, fullevery):
 @click.option('--fb-num', default="0", help="Framebuffer to display (/dev/fbX)", show_default=True)
 @click.option('--rotate', default=None, help="Rotate screen (90 / 180 / 270)")
 @click.option('--invert', default=False, is_flag=True, help="Invert colors")
+@click.option('--crop', default=False, is_flag=True, help="Crop (no scaling) instead of resizing to the display")
+@click.option('--crop-x', default=0, show_default=True, type=int, help="Crop start X (pixels) when using --crop")
+@click.option('--crop-y', default=0, show_default=True, type=int, help="Crop start Y (pixels) when using --crop")
 @click.option('--sleep', default=1, show_default=True, help="Refresh interval (s)", type=float)
 @click.option('--fullevery', default=50, show_default=True, help="# of partial updates between full updates")
 @click.pass_obj
-def fb(settings, fb_num, rotate, invert, sleep, fullevery):
+def fb(settings, fb_num, rotate, invert, crop, crop_x, crop_y, sleep, fullevery):
     """Display the framebuffer"""
     ptty = settings.get_init_tty()
-    ptty.showfb(int(fb_num), int(rotate) if rotate else None, invert, sleep, fullevery)
+    ptty.showfb(int(fb_num), int(rotate) if rotate else None, invert, sleep, fullevery, crop=crop, crop_x=crop_x, crop_y=crop_y)
 
 
 @click.command()
